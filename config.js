@@ -1,1 +1,1 @@
-window.BJ_CONFIG={ADMIN:{salt:'c36fed8f6a0f17ab225f022fc9875ac6',iter:150000,hash:'e4056288c9b543d322e1526f9ca6bec606e58d50b54f4ef9e02f448ce8cf56d5'}};
+window.BJ_CONFIG={ADMIN:{salt:'d8fbec2829737abe1eb71583acfe63e9',iter:150000,hash:'fae3d9d34f49afaaa84820e3f595ff6a0c86b9bc3bbb75e09557b973bf524675'}};
