@@ -47,3 +47,12 @@ button.ghost{background:transparent;border:2px solid var(--bd);color:var(--tx)}
 .h3{margin:14px 0 4px;font-size:1.05rem}
 .teams{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px}
 .teams button{padding:18px 10px;font-size:1.05rem;background:#fff;color:#46178f}
+.rc{background:#f4f0fb;border-radius:12px;padding:12px;margin:10px 0}
+.rh{display:flex;justify-content:space-between;align-items:center}.rh h3{margin:0}
+.chk{display:flex;gap:8px;align-items:center;margin:8px 0;font-weight:500}.chk input{width:auto;flex:none}
+details summary{cursor:pointer;font-weight:700}
+.note{font-size:.9rem;opacity:.75;margin:6px 0}
+pre.cfg{white-space:pre-wrap;word-break:break-all;background:#111;color:#9f9;padding:10px;border-radius:8px;font-size:.8rem}
+.rtag{text-align:center;font-weight:700;opacity:.85;margin:4px 0}
+button.sm{padding:6px 12px;font-size:.85rem}
+.card .hint{opacity:.75}

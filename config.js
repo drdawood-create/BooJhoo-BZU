@@ -1,0 +1,1 @@
+window.BJ_CONFIG={ADMIN:{salt:'c36fed8f6a0f17ab225f022fc9875ac6',iter:150000,hash:'e4056288c9b543d322e1526f9ca6bec606e58d50b54f4ef9e02f448ce8cf56d5'}};
