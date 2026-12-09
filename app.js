@@ -1,12 +1,39 @@
 'use strict';
-/* BooJho BZU – live quiz competitions. Static site: the host's browser is the "server".
-   Players connect to the host directly over WebRTC using PeerJS (public broker only used for the handshake). */
+/* BooJho BZU – live quiz competitions. Static site, no accounts and no own server.
+   Host and players exchange small messages through free public MQTT relays (WebSocket). Several relays are used at once
+   and duplicates are dropped, so the game keeps working if one relay is blocked or down. */
 (()=>{
 const $=id=>document.getElementById(id),app=$('app');
 const h=(t,a={},...k)=>{const e=document.createElement(t);for(const[x,v]of Object.entries(a)){if(v==null||v===false)continue;if(x==='class')e.className=v;else if(x.startsWith('on'))e[x]=v;else e.setAttribute(x,v)}k.flat().forEach(c=>{if(c!=null&&c!==false)e.append(c instanceof Node?c:document.createTextNode(c))});return e};
-const SH=['▲','◆','●','■'],PFX='boojho-bzu-',NL='\n';
+const SH=['▲','◆','●','■'],NS='boojho-bzu-v2',NL='\n',ONLINE_MS=15000;
+const BROKERS=['wss://broker.hivemq.com:8884/mqtt','wss://broker.emqx.io:8084/mqtt','wss://test.mosquitto.org:8081'];
 const {SAMPLE,PRESETS}=window.BJ;
-let peer=null,conn=null,G=null,S={ph:'lobby'},ME={},myAns=null,tRecv=0,tick=null,hostTick=null,gen=0;
+let net=null,G=null,S={ph:'lobby'},MY={sc:0,rank:0,last:null},meE=-2,ME={},myAns=null,tRecv=0,myCid='',joined=false,got=false;
+let tick=null,hostTick=null,sweepT=null,hbT=null,joinT=null,gen=0;
+const rid=()=>Math.random().toString(36).slice(2,10)+Date.now().toString(36).slice(-3);
+
+/* ---------- relay layer ---------- */
+function openNet(onMsg){
+ const clients=[],seen=new Set(),subs=[];let closed=false,rOk,rNo;
+ const ready=new Promise((a,b)=>{rOk=a;rNo=b});
+ const timer=setTimeout(()=>{if(!clients.some(c=>c.connected))rNo(new Error('timeout'))},10000);
+ BROKERS.forEach(url=>{
+  let c;try{c=mqtt.connect(url,{clientId:'bj_'+rid(),clean:true,keepalive:30,reconnectPeriod:3000,connectTimeout:8000})}catch(e){return}
+  clients.push(c);
+  c.on('connect',()=>{clearTimeout(timer);subs.forEach(t=>c.subscribe(t));rOk()});
+  c.on('message',(topic,buf)=>{if(closed)return;let m;try{m=JSON.parse(buf.toString())}catch(e){return}
+   if(!m||typeof m!=='object'||typeof m.i!=='string'||seen.has(m.i))return;seen.add(m.i);
+   if(seen.size>3000){const a=[...seen].slice(-1500);seen.clear();a.forEach(x=>seen.add(x))}onMsg(topic,m)});
+  c.on('error',()=>{});
+ });
+ return{ready,
+  sub(t){subs.push(t);clients.forEach(c=>{if(c.connected)c.subscribe(t)})},
+  pub(t,m){m.i=rid();const s=JSON.stringify(m);clients.forEach(c=>{if(c.connected)c.publish(t,s)})},
+  up(){return clients.filter(c=>c.connected).length},
+  close(){closed=true;clearTimeout(timer);clients.forEach(c=>{try{c.end(true)}catch(e){}})}};
+}
+const needNet=()=>{if(typeof mqtt==='undefined'){fail('The connection library could not load. Check your internet connection and reload.');return false}return true};
+const tH=pin=>NS+'/'+pin+'/h',tAll=pin=>NS+'/'+pin+'/all',tP=(pin,c)=>NS+'/'+pin+'/p/'+c;
 
 /* ---------- helpers ---------- */
 const LS={get(){try{return JSON.parse(localStorage.getItem('boojho.sets')||'{}')}catch(e){return{}}},set(o){try{localStorage.setItem('boojho.sets',JSON.stringify(o))}catch(e){}}};
@@ -17,19 +44,18 @@ function parse(t){const out=[];for(const b of t.split(/\n\s*\n/)){const L=b.trim
 function dl(name,text,type){const a=h('a',{href:URL.createObjectURL(new Blob([text],{type})),download:name});document.body.append(a);a.click();a.remove()}
 const logo=()=>h('div',{class:'logo'},h('span',{class:'bj'},'BooJho'),h('span',{class:'bz'},'BZU'));
 const lb=rows=>h('ul',{class:'lb'},rows.map((r,i)=>h('li',{},h('span',{},(i+1)+'. '+r.n+(r.t?' · '+r.t:'')),h('b',{},r.s))));
-function cleanup(){gen++;clearInterval(tick);clearInterval(hostTick);try{conn&&conn.close()}catch(e){}try{peer&&peer.destroy()}catch(e){}conn=peer=null;G=null}
+function cleanup(){gen++;[tick,hostTick,sweepT,hbT,joinT].forEach(clearInterval);tick=hostTick=sweepT=hbT=joinT=null;try{net&&net.close()}catch(e){}net=null;G=null;joined=false;got=false}
 function fail(msg){cleanup();home(msg)}
-const needPeer=()=>{if(typeof Peer==='undefined'){fail('The connection library could not load. Check your internet connection and reload.');return false}return true};
 
 /* ---------- home ---------- */
 function home(msg){
- cleanup();app.innerHTML='';S={ph:'lobby'};myAns=null;
+ cleanup();app.innerHTML='';S={ph:'lobby'};MY={sc:0,rank:0,last:null};meE=-2;myAns=null;
  const pin=new URLSearchParams(location.search).get('pin')||'';
  app.append(logo(),h('p',{class:'sub'},'Live quiz competitions for classrooms and departments'));
  if(msg)app.append(h('p',{class:'err'},msg));
  app.append(
   h('div',{class:'card'},h('h2',{},'Join a game'),h('div',{class:'row'},
-   h('div',{},h('label',{},'Game PIN'),h('input',{id:'pin',inputmode:'numeric',maxlength:'4',value:pin})),
+   h('div',{},h('label',{},'Game PIN'),h('input',{id:'pin',inputmode:'numeric',maxlength:'6',value:pin})),
    h('div',{},h('label',{},'Nickname (use your roll no. if asked)'),h('input',{id:'nick',maxlength:'16'}))),
    h('p',{},h('button',{onclick:join},'Join'))),
   h('div',{class:'card'},h('h2',{},'Host a competition'),h('p',{class:'hint'},'Open this page on the projector or your laptop. Players join from their phones with the PIN.'),h('button',{onclick:hostSetup},'Create a game')));
@@ -62,50 +88,62 @@ function createGame(){
  const mode=$('mode').value,teams=$('teams').value.split(',').map(s=>s.trim()).filter(Boolean).slice(0,8);
  if(mode==='team'&&teams.length<2){$('herr').textContent='Add at least two team names.';return}
  const cfg={title:$('ttl').value.trim()||'Quiz',lim:Math.min(120,Math.max(5,+$('lim').value||20)),mode,teams,qs};
- if(needPeer())startHost(cfg,0);
+ if(needNet())startHost(cfg);
 }
 
 /* ---------- host: game ---------- */
-function startHost(cfg,tries){
- cleanup();const g=gen,pin=String(Math.floor(1000+Math.random()*9000));
+async function startHost(cfg){
+ cleanup();const g=gen,pin=String(Math.floor(100000+Math.random()*900000));
  app.innerHTML='';app.append(logo(),h('p',{class:'sub'},'Starting game…'));
- const p=new Peer(PFX+pin);peer=p;
- p.on('open',()=>{if(g!==gen)return;G={...cfg,pin,qi:-1,ph:'lobby',e:0,t0:0,pl:{},cnt:[]};p.on('connection',onConn);hostView()});
- p.on('error',e=>{if(g!==gen)return;if(e.type==='unavailable-id'&&tries<5)return startHost(cfg,tries+1);fail('Could not start the game ('+e.type+'). Check your internet connection and try again.')});
+ const n=openNet((t,m)=>{if(g===gen&&G)onMsg(m)});net=n;n.sub(tH(pin));
+ try{await n.ready}catch(e){if(g===gen)fail('Could not reach any relay server. Check your internet connection (or try another network) and try again.');return}
+ if(g!==gen)return;
+ G={...cfg,pin,qi:-1,ph:'lobby',e:0,t0:0,pl:{},cnt:[]};
+ sweepT=setInterval(()=>{if(!G)return;let ch=false;const now=Date.now();plist().forEach(p=>{if(p.online&&now-p.seen>ONLINE_MS){p.online=false;ch=true}});if(ch)refresh()},4000);
+ hostView();
 }
 const plist=()=>Object.values(G.pl);
 const online=()=>plist().filter(p=>p.online);
-function onConn(c){const g=gen;
- c.on('data',m=>{if(g===gen&&m&&typeof m==='object')onMsg(c,m)});
- c.on('close',()=>{if(g!==gen||!G)return;plist().forEach(p=>{if(p.conn===c)p.online=false});hostUpdate()});
-}
-function onMsg(c,m){
+const pubTo=(c,m)=>{if(net&&G)net.pub(tP(G.pin,c),m)};
+function onMsg(m){
+ if(!G||!m||typeof m.c!=='string'||!m.c)return;
+ const p0=plist().find(x=>x.cid===m.c);
  if(m.t==='join'){
   const nick=String(m.nick||'').trim().slice(0,16);if(!nick)return;
-  const ex=plist().find(p=>p.nick.toLowerCase()===nick.toLowerCase());
-  if(ex&&ex.online&&ex.conn!==c&&ex.conn.open)return c.send({t:'err',m:'That nickname is already taken. Pick another.'});
-  let team=ex?ex.team:(G.teams.includes(m.team)?m.team:'');
-  if(G.mode==='team'&&!team)return c.send({t:'teams',teams:G.teams});
+  const ex=plist().find(x=>x.nick.toLowerCase()===nick.toLowerCase());
+  if(ex&&ex.cid!==m.c&&ex.online)return pubTo(m.c,{t:'err',m:'That nickname is already taken. Pick another.'});
+  const team=ex?ex.team:(G.teams.includes(m.team)?m.team:'');
+  if(G.mode==='team'&&!team)return pubTo(m.c,{t:'teams',teams:G.teams});
   const p=ex||{id:nick.toLowerCase(),nick,team,sc:0,cor:0,res:[],ans:null,last:null};
-  p.conn=c;p.online=true;G.pl[p.id]=p;c.send({t:'ok',nick:p.nick,team:p.team});sendTo(p);hostUpdate();
- }else if(m.t==='ans'){
-  const p=plist().find(x=>x.conn===c);if(!p||G.ph!=='q'||m.q!==G.qi||p.ans)return;
-  const i=+m.i;if(!(i>=0&&i<G.qs[G.qi].o.length))return;
-  p.ans={i,ms:Math.min(G.lim*1000,Math.max(0,+m.ms||0))};hostUpdate();
+  p.cid=m.c;p.online=true;p.seen=Date.now();G.pl[p.id]=p;
+  pubTo(m.c,{t:'ok',nick:p.nick,team:p.team});sendTo(p);refresh();
+ }else if(!p0)return;
+ else if(m.t==='bye'){p0.online=false;refresh()}
+ else{
+  p0.seen=Date.now();if(!p0.online){p0.online=true;refresh()}
+  if(m.t==='ans'){
+   if(G.ph!=='q'||m.q!==G.qi||p0.ans)return;
+   const i=+m.k;if(!(i>=0&&i<G.qs[G.qi].o.length))return;
+   p0.ans={i,ms:Math.min(G.lim*1000,Math.max(0,+m.ms||0))};refresh();
+  }else if(m.t==='hb'){
+   if(m.e!==G.e||((G.ph==='reveal'||G.ph==='end')&&m.me!==G.e))sendTo(p0);
+  }
  }
 }
 function ranked(){return plist().sort((a,b)=>b.sc-a.sc||b.cor-a.cor||a.nick.localeCompare(b.nick))}
 function teamBoard(){if(G.mode!=='team')return[];return G.teams.map(t=>{const m=plist().filter(p=>p.team===t);return{n:t,s:m.length?Math.round(m.reduce((a,p)=>a+p.sc,0)/m.length):0,k:m.length}}).sort((a,b)=>b.s-a.s)}
-function stateFor(p){const q=G.qs[G.qi],r=ranked();
+function shared(){const q=G.qs[G.qi],r=ranked();
  const s={ph:G.ph,qi:G.qi,n:G.qs.length,title:G.title,lim:G.lim,mode:G.mode,e:G.e,board:r.slice(0,10).map(x=>({n:x.nick,t:x.team,s:x.sc})),tb:teamBoard().map(x=>({n:x.n,s:x.s}))};
  if(q&&G.ph!=='lobby'){s.t=q.t;s.o=q.o}
  if(G.ph==='reveal'||G.ph==='end'){if(q)s.c=q.a;s.cnt=G.cnt}
- if(p)s.me={sc:p.sc,rank:r.indexOf(p)+1,last:p.last,team:p.team};return s}
-function sendTo(p){try{if(p.conn&&p.conn.open)p.conn.send({t:'state',s:stateFor(p)})}catch(e){}}
-function bcast(){online().forEach(sendTo)}
-function hostUpdate(){if(!G)return;
+ return s}
+const meOf=(p,r)=>({sc:p.sc,rank:r.indexOf(p)+1,last:p.last,team:p.team});
+function sendTo(p){if(!G)return;pubTo(p.cid,{t:'state',s:shared()});pubTo(p.cid,{t:'me',e:G.e,me:meOf(p,ranked())})}
+function bcast(){if(!G||!net)return;net.pub(tAll(G.pin),{t:'state',s:shared()});
+ if(G.ph==='reveal'||G.ph==='end'){const r=ranked();online().forEach(p=>pubTo(p.cid,{t:'me',e:G.e,me:meOf(p,r)}))}}
+function refresh(){if(!G)return;
  if(G.ph==='q'){const o=online();if(o.length&&o.every(p=>p.ans))return reveal()}
- hostView();bcast()}
+ hostView()}
 function startQ(){if(G.ph==='q'||!online().length&&G.qi<0)return;G.qi++;G.e++;
  if(G.qi>=G.qs.length){G.ph='end';hostView();bcast();return}
  G.ph='q';G.t0=Date.now();plist().forEach(p=>p.ans=null);clearInterval(hostTick);
@@ -148,29 +186,37 @@ function hostView(){
 }
 
 /* ---------- player ---------- */
-function join(){
+async function join(){
  const pin=$('pin').value.trim(),nick=$('nick').value.trim().slice(0,16);
- if(!/^\d{4}$/.test(pin)||!nick)return home('Enter the 4-digit PIN and a nickname.');
- if(!needPeer())return;
- ME={pin,nick};cleanup();const g=gen;
+ if(!/^\d{6}$/.test(pin)||!nick)return home('Enter the 6-digit PIN and a nickname.');
+ if(!needNet())return;
+ cleanup();const g=gen;ME={pin,nick};
+ try{myCid=sessionStorage.getItem('bj.cid.'+pin)||''}catch(e){myCid=''}
+ if(!myCid){myCid=rid();try{sessionStorage.setItem('bj.cid.'+pin,myCid)}catch(e){}}
  app.innerHTML='';app.append(logo(),h('p',{class:'sub'},'Connecting…'));
- const to=setTimeout(()=>{if(g===gen)fail('Could not reach the game. Check the PIN. Some campus Wi-Fi networks block direct connections — try mobile data.')},15000);
- const p=new Peer();peer=p;
- p.on('error',e=>{if(g!==gen)return;clearTimeout(to);fail(e.type==='peer-unavailable'?'No game found with that PIN.':'Connection problem ('+e.type+').')});
- p.on('open',()=>{if(g!==gen)return;const c=p.connect(PFX+pin,{reliable:true});conn=c;
-  c.on('open',()=>{if(g===gen)c.send({t:'join',nick})});
-  c.on('data',m=>{if(g!==gen||!m)return;
-   if(m.t==='err'){clearTimeout(to);fail(m.m)}
-   else if(m.t==='teams'){clearTimeout(to);teamPick(m.teams)}
-   else if(m.t==='ok'){clearTimeout(to);ME.nick=m.nick;ME.team=m.team}
-   else if(m.t==='state'){const s=m.s;if(!S||s.e!==S.e||s.ph!==S.ph)tRecv=Date.now();if(s.qi!==S.qi)myAns=null;S=s;playerView()}});
-  c.on('close',()=>{if(g===gen)fail('Disconnected from the host. Join again with the PIN — your score is kept.')})});
+ const n=openNet((t,m)=>{if(g===gen)onHost(m)});net=n;
+ n.sub(tAll(pin));n.sub(tP(pin,myCid));
+ try{await n.ready}catch(e){if(g===gen)fail('Could not reach the relay servers. Check your internet connection (or try another network) and try again.');return}
+ if(g!==gen)return;
+ const send=team=>n.pub(tH(pin),{t:'join',c:myCid,nick:ME.nick,team});
+ ME.send=send;send();
+ let tries=0;
+ joinT=setInterval(()=>{if(g!==gen)return;if(got){clearInterval(joinT);return}
+  if(++tries>=4){fail('No game found with that PIN. Check the PIN and try again.');return}send()},3000);
+ hbT=setInterval(()=>n.pub(tH(pin),{t:'hb',c:myCid,e:S.e==null?-1:S.e,me:meE}),4000);
+}
+function onHost(m){
+ if(m.t==='err'){got=true;fail(m.m)}
+ else if(m.t==='teams'){got=true;teamPick(m.teams)}
+ else if(m.t==='ok'){got=true;joined=true;ME.nick=m.nick;ME.team=m.team}
+ else if(m.t==='state'&&joined){const s=m.s;if(!s||typeof s!=='object')return;if(s.e!==S.e||s.ph!==S.ph)tRecv=Date.now();if(s.qi!==S.qi)myAns=null;S=s;playerView()}
+ else if(m.t==='me'&&joined){if(m.me)MY=m.me;meE=m.e;playerView()}
 }
 function teamPick(teams){app.innerHTML='';clearInterval(tick);
- app.append(logo(),h('p',{class:'sub'},'Pick your team, '+ME.nick),h('div',{class:'teams'},teams.map(t=>h('button',{onclick:()=>conn.send({t:'join',nick:ME.nick,team:t})},t))))}
-function answer(i){if(myAns!==null||S.ph!=='q')return;myAns=i;conn.send({t:'ans',q:S.qi,i,ms:Date.now()-tRecv});playerView()}
+ app.append(logo(),h('p',{class:'sub'},'Pick your team, '+ME.nick),h('div',{class:'teams'},teams.map(t=>h('button',{onclick:()=>ME.send(t)},t))))}
+function answer(i){if(myAns!==null||S.ph!=='q'||!net)return;myAns=i;net.pub(tH(ME.pin),{t:'ans',c:myCid,q:S.qi,k:i,ms:Date.now()-tRecv});playerView()}
 function playerView(){
- app.innerHTML='';clearInterval(tick);const me=S.me||{sc:0,rank:0,last:null};
+ app.innerHTML='';clearInterval(tick);const me=MY;
  if(S.ph==='lobby'){app.append(logo(),h('h2',{},'You’re in!'),h('p',{class:'sub'},ME.nick+(ME.team?' · '+ME.team:'')+' — watch the host’s screen. The quiz starts soon.'));return}
  if(S.ph==='q'){
   if(myAns!==null){app.append(h('div',{class:'big'},'Answer locked in'),h('p',{class:'mut'},'Waiting for others…'));return}
@@ -178,10 +224,11 @@ function playerView(){
    h('div',{class:'grid'},(S.o||[]).map((t,i)=>h('button',{class:'opt o'+i,onclick:()=>answer(i)},SH[i]+' '+t))));
   tick=setInterval(()=>{const b=$('tb');if(b)b.style.width=Math.max(0,100-(Date.now()-tRecv)/(S.lim*1000)*100)+'%'},250);return}
  if(S.ph==='reveal'){const l=me.last||{};
-  app.append(h('div',{class:'big'},l.ok===null||!l.ok&&myAns===null?'Time’s up':l.ok?'Correct ✓':'Wrong ✗'),h('p',{class:'mut'},'Correct answer: '+((S.o||[])[S.c]||'')),
+  app.append(h('div',{class:'big'},l.ok===true?'Correct ✓':l.ok===false?'Wrong ✗':l.ok===null?'Time’s up':'…'),h('p',{class:'mut'},'Correct answer: '+((S.o||[])[S.c]||'')),
    h('p',{class:'mut'},(l.pts?'+'+l.pts+' points · ':'')+'Score '+me.sc+' · Rank #'+me.rank),h('div',{class:'h3'},'Top players'),lb((S.board||[]).slice(0,5)));return}
  app.append(logo(),h('div',{class:'big'},me.rank?'You finished #'+me.rank:'Thanks for playing'),h('p',{class:'mut'},'Score: '+me.sc),
   S.tb&&S.tb.length?h('div',{},h('div',{class:'h3'},'Winning team: '+S.tb[0].n),lb(S.tb)):null,lb((S.board||[]).slice(0,10)));
 }
+addEventListener('pagehide',()=>{try{if(net&&joined&&ME.pin)net.pub(tH(ME.pin),{t:'bye',c:myCid})}catch(e){}});
 home();
 })();
